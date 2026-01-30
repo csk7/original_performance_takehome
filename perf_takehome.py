@@ -49,7 +49,12 @@ class KernelBuilder:
         return DebugInfo(scratch_map=self.scratch_debug)
 
     def build(self, slots: list[tuple[Engine, tuple]], vliw: bool = False):
-        # Simple slot packing that just uses one slot per instruction bundle
+        # Simple slot packing - one operation per instruction bundle
+        # PREFETCHING OPPORTUNITIES (not implemented due to dependency complexity):
+        # 1. Use both load slots (limit: 2) to load 2 node values in parallel
+        # 2. Use multiple ALU slots (limit: 12) to compute addresses in parallel
+        # 3. Prefetch next chunk's indices/values during hash computation (double buffering)
+        # 4. Overlap address computation with memory loads
         instrs = []
         for engine, slot in slots:
             instrs.append({engine: [slot]})
@@ -82,6 +87,22 @@ class KernelBuilder:
             slots.append(("alu", (op3, tmp2, val_hash_addr, self.scratch_const(val3))))
             slots.append(("alu", (op2, val_hash_addr, tmp1, tmp2)))
             slots.append(("debug", ("compare", val_hash_addr, (round, i, "hash_stage", hi))))
+
+        return slots
+
+    def build_hash_vector(self, val_hash_addr, tmp1, tmp2, hash_consts1, hash_consts3, round, base_i, chunk_size):
+        """Vectorized version of build_hash for VLEN elements"""
+        slots = []
+
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            # Vector operations using pre-allocated constants
+            slots.append(("valu", (op1, tmp1, val_hash_addr, hash_consts1[val1])))
+            slots.append(("valu", (op3, tmp2, val_hash_addr, hash_consts3[val3])))
+            slots.append(("valu", (op2, val_hash_addr, tmp1, tmp2)))
+            
+            # Debug compares for each element
+            for vi in range(chunk_size):
+                slots.append(("debug", ("compare", val_hash_addr + vi, (round, base_i + vi, "hash_stage", hi))))
 
         return slots
 
@@ -125,48 +146,107 @@ class KernelBuilder:
 
         body = []  # array of slots
 
-        # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
-        tmp_addr = self.alloc_scratch("tmp_addr")
+        # Vector scratch registers (VLEN elements each)
+        vec_idx = self.alloc_scratch("vec_idx", VLEN)
+        vec_val = self.alloc_scratch("vec_val", VLEN)
+        vec_node_val = self.alloc_scratch("vec_node_val", VLEN)
+        vec_addr = self.alloc_scratch("vec_addr", VLEN)
+        vec_tmp1 = self.alloc_scratch("vec_tmp1", VLEN)
+        vec_tmp2 = self.alloc_scratch("vec_tmp2", VLEN)
+        vec_tmp3 = self.alloc_scratch("vec_tmp3", VLEN)
+        
+        # Scalar scratch for base addresses
+        tmp_base_idx = self.alloc_scratch("tmp_base_idx")
+        tmp_base_val = self.alloc_scratch("tmp_base_val")
+        tmp_forest_base = self.alloc_scratch("tmp_forest_base")
+        tmp_n_nodes = self.alloc_scratch("tmp_n_nodes")
+        # Use separate temp addresses for each vector element to avoid conflicts
+        tmp_addrs = [self.alloc_scratch(f"tmp_addr_{i}") for i in range(VLEN)]
+        
+        # Broadcast constants to vectors
+        vec_zero = self.alloc_scratch("vec_zero", VLEN)
+        vec_one = self.alloc_scratch("vec_one", VLEN)
+        vec_two = self.alloc_scratch("vec_two", VLEN)
+        vec_n_nodes = self.alloc_scratch("vec_n_nodes", VLEN)
+        body.append(("valu", ("vbroadcast", vec_zero, zero_const)))
+        body.append(("valu", ("vbroadcast", vec_one, one_const)))
+        body.append(("valu", ("vbroadcast", vec_two, two_const)))
+        
+        # Pre-allocate hash constants as vectors
+        hash_consts1 = {}
+        hash_consts3 = {}
+        for op1, val1, op2, op3, val3 in HASH_STAGES:
+            if val1 not in hash_consts1:
+                hash_consts1[val1] = self.alloc_scratch(f"hash_const1_{val1}", VLEN)
+                body.append(("valu", ("vbroadcast", hash_consts1[val1], self.scratch_const(val1))))
+            if val3 not in hash_consts3:
+                hash_consts3[val3] = self.alloc_scratch(f"hash_const3_{val3}", VLEN)
+                body.append(("valu", ("vbroadcast", hash_consts3[val3], self.scratch_const(val3))))
 
         for round in range(rounds):
-            for i in range(batch_size):
-                i_const = self.scratch_const(i)
-                # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "idx"))))
-                # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_val, (round, i, "val"))))
-                # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_node_val, (round, i, "node_val"))))
-                # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i))
-                body.append(("debug", ("compare", tmp_val, (round, i, "hashed_val"))))
-                # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("alu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("alu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("select", tmp3, tmp1, one_const, two_const)))
-                body.append(("alu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "next_idx"))))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "wrapped_idx"))))
-                # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
-                # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
+            # Copy round-invariant values from scratch (they're already loaded in init)
+            # Use alu to copy scratch values (add with zero)
+            body.append(("alu", ("+", tmp_forest_base, self.scratch["forest_values_p"], zero_const)))
+            body.append(("alu", ("+", tmp_n_nodes, self.scratch["n_nodes"], zero_const)))
+            body.append(("valu", ("vbroadcast", vec_n_nodes, tmp_n_nodes)))
+            
+            # Process batch in chunks of VLEN
+            for chunk_start in range(0, batch_size, VLEN):
+                chunk_size = min(VLEN, batch_size - chunk_start)
+                base_addr = self.scratch_const(chunk_start)
+                
+                # Load base addresses for this chunk
+                body.append(("alu", ("+", tmp_base_idx, self.scratch["inp_indices_p"], base_addr)))
+                body.append(("alu", ("+", tmp_base_val, self.scratch["inp_values_p"], base_addr)))
+                
+                # Load indices and values in vectors
+                body.append(("load", ("vload", vec_idx, tmp_base_idx)))
+                body.append(("load", ("vload", vec_val, tmp_base_val)))
+                
+                # Debug compares for loaded indices and values
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", vec_idx + vi, (round, chunk_start + vi, "idx"))))
+                    body.append(("debug", ("compare", vec_val + vi, (round, chunk_start + vi, "val"))))
+                
+                # Load node values - each has different address, so use scalar loads
+                # Compute addresses: forest_values_p + idx for each element
+                # PREFETCH OPPORTUNITY: Could compute all addresses first, then load 2 at a time
+                # using both load slots (limit: 2), but requires careful dependency tracking
+                for vi in range(chunk_size):
+                    body.append(("alu", ("+", tmp_addrs[vi], tmp_forest_base, vec_idx + vi)))
+                    body.append(("load", ("load", vec_node_val + vi, tmp_addrs[vi])))
+                    body.append(("debug", ("compare", vec_node_val + vi, (round, chunk_start + vi, "node_val"))))
+                
+                # val = myhash(val ^ node_val) - vectorized
+                body.append(("valu", ("^", vec_val, vec_val, vec_node_val)))
+                body.extend(self.build_hash_vector(vec_val, vec_tmp1, vec_tmp2, hash_consts1, hash_consts3, round, chunk_start, chunk_size))
+                
+                # Debug compares for hashed values
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", vec_val + vi, (round, chunk_start + vi, "hashed_val"))))
+                
+                # idx = 2*idx + (1 if val % 2 == 0 else 2) - vectorized
+                body.append(("valu", ("%", vec_tmp1, vec_val, vec_two)))
+                body.append(("valu", ("==", vec_tmp1, vec_tmp1, vec_zero)))
+                body.append(("flow", ("vselect", vec_tmp3, vec_tmp1, vec_one, vec_two)))
+                body.append(("valu", ("*", vec_idx, vec_idx, vec_two)))
+                body.append(("valu", ("+", vec_idx, vec_idx, vec_tmp3)))
+                
+                # Debug compares for next indices
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", vec_idx + vi, (round, chunk_start + vi, "next_idx"))))
+                
+                # idx = 0 if idx >= n_nodes else idx - vectorized
+                body.append(("valu", ("<", vec_tmp1, vec_idx, vec_n_nodes)))
+                body.append(("flow", ("vselect", vec_idx, vec_tmp1, vec_idx, vec_zero)))
+                
+                # Debug compares for wrapped indices
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", vec_idx + vi, (round, chunk_start + vi, "wrapped_idx"))))
+                
+                # Store results back - vectorized
+                body.append(("store", ("vstore", tmp_base_idx, vec_idx)))
+                body.append(("store", ("vstore", tmp_base_val, vec_val)))
 
         body_instrs = self.build(body)
         self.instrs.extend(body_instrs)
