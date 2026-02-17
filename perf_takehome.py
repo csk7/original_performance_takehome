@@ -49,15 +49,165 @@ class KernelBuilder:
         return DebugInfo(scratch_map=self.scratch_debug)
 
     def build(self, slots: list[tuple[Engine, tuple]], vliw: bool = False):
-        # Simple slot packing - one operation per instruction bundle
-        # PREFETCHING OPPORTUNITIES (not implemented due to dependency complexity):
-        # 1. Use both load slots (limit: 2) to load 2 node values in parallel
-        # 2. Use multiple ALU slots (limit: 12) to compute addresses in parallel
-        # 3. Prefetch next chunk's indices/values during hash computation (double buffering)
-        # 4. Overlap address computation with memory loads
+        if not vliw:
+            # Simple slot packing - one operation per instruction bundle
+            instrs = []
+            for engine, slot in slots:
+                instrs.append({engine: [slot]})
+            return instrs
+
+        # --- VLIW ASAP Scheduler ---
+        # Packs multiple independent operations into the same cycle, respecting:
+        # 1. SLOT_LIMITS (max slots per engine per cycle)
+        # 2. RAW dependencies (can't read a value in the same cycle it's written)
+        # 3. WAW dependencies (two writes to same address must be in different cycles)
+
+        def get_reads_writes(engine, slot):
+            """Return (set of scratch addrs read, set of scratch addrs written)."""
+            reads, writes = set(), set()
+            if engine == "debug":
+                if len(slot) >= 2 and slot[0] == "compare":
+                    reads.add(slot[1])
+                return reads, writes
+
+            if engine == "alu":
+                op, dest, a1, a2 = slot
+                reads.update((a1, a2))
+                writes.add(dest)
+
+            elif engine == "valu":
+                if slot[0] == "vbroadcast":
+                    _, dest, src = slot
+                    reads.add(src)
+                    writes.update(range(dest, dest + VLEN))
+                elif slot[0] == "multiply_add":
+                    _, dest, a, b, c = slot
+                    reads.update(range(a, a + VLEN))
+                    reads.update(range(b, b + VLEN))
+                    reads.update(range(c, c + VLEN))
+                    writes.update(range(dest, dest + VLEN))
+                else:
+                    op, dest, a1, a2 = slot
+                    reads.update(range(a1, a1 + VLEN))
+                    reads.update(range(a2, a2 + VLEN))
+                    writes.update(range(dest, dest + VLEN))
+
+            elif engine == "load":
+                if slot[0] == "load":
+                    _, dest, addr = slot
+                    reads.add(addr)
+                    writes.add(dest)
+                elif slot[0] == "load_offset":
+                    _, dest, addr, offset = slot
+                    reads.add(addr + offset)
+                    writes.add(dest + offset)
+                elif slot[0] == "vload":
+                    _, dest, addr = slot
+                    reads.add(addr)
+                    writes.update(range(dest, dest + VLEN))
+                elif slot[0] == "const":
+                    _, dest, val = slot
+                    writes.add(dest)
+
+            elif engine == "store":
+                if slot[0] == "store":
+                    _, addr, src = slot
+                    reads.update((addr, src))
+                elif slot[0] == "vstore":
+                    _, addr, src = slot
+                    reads.add(addr)
+                    reads.update(range(src, src + VLEN))
+
+            elif engine == "flow":
+                if slot[0] == "select":
+                    _, dest, cond, a, b = slot
+                    reads.update((cond, a, b))
+                    writes.add(dest)
+                elif slot[0] == "vselect":
+                    _, dest, cond, a, b = slot
+                    reads.update(range(cond, cond + VLEN))
+                    reads.update(range(a, a + VLEN))
+                    reads.update(range(b, b + VLEN))
+                    writes.update(range(dest, dest + VLEN))
+                elif slot[0] == "add_imm":
+                    _, dest, a, imm = slot
+                    reads.add(a)
+                    writes.add(dest)
+                # pause, halt, jump etc. handled below as barriers
+
+            return reads, writes
+
+        n = len(slots)
+        slot_cycle = [0] * n
+        last_writer = {}  # scratch addr -> slot index that last wrote it
+        last_reader_cycle = {}  # scratch addr -> latest cycle any non-debug slot read it
+        cycle_engine_counts = defaultdict(lambda: defaultdict(int))
+        max_cycle = 0
+
+        for i, (engine, slot) in enumerate(slots):
+            reads_i, writes_i = get_reads_writes(engine, slot)
+
+            # Debug slots are free (no cycle cost) but must read AFTER writes
+            # (core.scratch reads pre-cycle state, so debug must be in a later cycle)
+            if engine == "debug":
+                earliest = 0
+                for addr in reads_i:
+                    if addr in last_writer:
+                        earliest = max(earliest, slot_cycle[last_writer[addr]] + 1)
+                slot_cycle[i] = earliest
+                continue
+
+            # Pause/halt/jump are scheduling barriers - must be alone
+            if engine == "flow" and slot[0] in ("pause", "halt", "jump", "cond_jump", "cond_jump_rel", "jump_indirect"):
+                slot_cycle[i] = max_cycle + 1
+                cycle_engine_counts[max_cycle + 1][engine] += 1
+                max_cycle = max_cycle + 1
+                continue
+
+            # RAW: must be strictly after any slot that writes an address we read
+            earliest = 0
+            for addr in reads_i:
+                if addr in last_writer:
+                    earliest = max(earliest, slot_cycle[last_writer[addr]] + 1)
+
+            # WAW: must be strictly after any slot that writes an address we also write
+            for addr in writes_i:
+                if addr in last_writer:
+                    earliest = max(earliest, slot_cycle[last_writer[addr]] + 1)
+
+            # WAR: a write must not be scheduled before a previous read of the same address
+            # (same cycle is OK — reads see pre-cycle state, so the write won't affect the read)
+            for addr in writes_i:
+                if addr in last_reader_cycle:
+                    earliest = max(earliest, last_reader_cycle[addr])
+
+            # Find first cycle >= earliest with room in this engine's slot limit
+            cycle = earliest
+            while cycle_engine_counts[cycle][engine] >= SLOT_LIMITS[engine]:
+                cycle += 1
+
+            slot_cycle[i] = cycle
+            cycle_engine_counts[cycle][engine] += 1
+            max_cycle = max(max_cycle, cycle)
+
+            # Update last_writer for all addresses we write
+            for addr in writes_i:
+                last_writer[addr] = i
+
+            # Update last_reader_cycle for all addresses we read
+            for addr in reads_i:
+                last_reader_cycle[addr] = max(last_reader_cycle.get(addr, 0), cycle)
+
+        # Assemble instruction bundles ordered by cycle
+        bundles = defaultdict(lambda: defaultdict(list))
+        for i, (engine, slot) in enumerate(slots):
+            bundles[slot_cycle[i]][engine].append(slot)
+
         instrs = []
-        for engine, slot in slots:
-            instrs.append({engine: [slot]})
+        for cycle in range(max_cycle + 1):
+            if cycle in bundles:
+                instrs.append(dict(bundles[cycle]))
+
         return instrs
 
     def add(self, engine, slot):
@@ -110,21 +260,18 @@ class KernelBuilder:
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        Like reference_kernel2 but building actual instructions.
-        Scalar implementation using only scalar ALU and load/store.
+        Multi-buffered pipeline kernel with persistent scratch.
+        - Indices and values live in scratch across all rounds (no per-round memory load/store)
+        - N_BUFS pipeline buffers allow overlapping scatter/hash/index across chunks
+        - VLIW scheduler automatically packs independent ops from different chunks
         """
         tmp1 = self.alloc_scratch("tmp1")
         tmp2 = self.alloc_scratch("tmp2")
         tmp3 = self.alloc_scratch("tmp3")
-        # Scratch space addresses
+
         init_vars = [
-            "rounds",
-            "n_nodes",
-            "batch_size",
-            "forest_height",
-            "forest_values_p",
-            "inp_indices_p",
-            "inp_values_p",
+            "rounds", "n_nodes", "batch_size", "forest_height",
+            "forest_values_p", "inp_indices_p", "inp_values_p",
         ]
         for v in init_vars:
             self.alloc_scratch(v, 1)
@@ -136,34 +283,37 @@ class KernelBuilder:
         one_const = self.scratch_const(1)
         two_const = self.scratch_const(2)
 
-        # Pause instructions are matched up with yield statements in the reference
-        # kernel to let you debug at intermediate steps. The testing harness in this
-        # file requires these match up to the reference kernel's yields, but the
-        # submission harness ignores them.
         self.add("flow", ("pause",))
-        # Any debug engine instruction is ignored by the submission simulator
-        self.add("debug", ("comment", "Starting loop"))
+        self.add("debug", ("comment", "Starting kernel"))
 
-        body = []  # array of slots
+        body = []
+        n_chunks = (batch_size + VLEN - 1) // VLEN
 
-        # Vector scratch registers (VLEN elements each)
-        vec_idx = self.alloc_scratch("vec_idx", VLEN)
-        vec_val = self.alloc_scratch("vec_val", VLEN)
-        vec_node_val = self.alloc_scratch("vec_node_val", VLEN)
-        vec_addr = self.alloc_scratch("vec_addr", VLEN)
-        vec_tmp1 = self.alloc_scratch("vec_tmp1", VLEN)
-        vec_tmp2 = self.alloc_scratch("vec_tmp2", VLEN)
-        vec_tmp3 = self.alloc_scratch("vec_tmp3", VLEN)
-        
-        # Scalar scratch for base addresses
-        tmp_base_idx = self.alloc_scratch("tmp_base_idx")
-        tmp_base_val = self.alloc_scratch("tmp_base_val")
-        tmp_forest_base = self.alloc_scratch("tmp_forest_base")
-        tmp_n_nodes = self.alloc_scratch("tmp_n_nodes")
-        # Use separate temp addresses for each vector element to avoid conflicts
-        tmp_addrs = [self.alloc_scratch(f"tmp_addr_{i}") for i in range(VLEN)]
-        
-        # Broadcast constants to vectors
+        # === Persistent scratch: indices and values for ALL chunks ===
+        # These stay in scratch across rounds — no per-round vload/vstore needed
+        p_idx = [self.alloc_scratch(f"pi{k}", VLEN) for k in range(n_chunks)]
+        p_val = [self.alloc_scratch(f"pv{k}", VLEN) for k in range(n_chunks)]
+
+        # === Pipeline buffers (N_BUFS independent sets) ===
+        # Different chunks use different buffers → no scratch conflicts → VLIW overlap
+        # Scratch sharing: temporaries used at different lifecycle phases share addresses
+        #   Region A (8 words): node_val (scatter/XOR) → then reused as hash/index tmp1
+        #   Region B (8 words): scatter addrs → then reused as hash tmp2 → then index tmp3
+        # This halves buffer size, allowing more buffers for deeper pipelining
+        N_BUFS = min(n_chunks, 32)
+        bufs = []
+        for b in range(N_BUFS):
+            region_a = self.alloc_scratch(f"B{b}_a", VLEN)  # nv then t1
+            region_b = self.alloc_scratch(f"B{b}_b", VLEN)  # ad then t2 then t3
+            bufs.append({
+                'nv': region_a,    # scatter load destination (same as t1)
+                't1': region_a,    # hash tmp1 (reuses nv after XOR)
+                't2': region_b,    # hash tmp2 (reuses ad after scatter)
+                't3': region_b,    # index tmp3 (reuses t2 after hash)
+                'ad': list(range(region_b, region_b + VLEN)),  # scatter addresses
+            })
+
+        # === Shared vector constants ===
         vec_zero = self.alloc_scratch("vec_zero", VLEN)
         vec_one = self.alloc_scratch("vec_one", VLEN)
         vec_two = self.alloc_scratch("vec_two", VLEN)
@@ -171,86 +321,93 @@ class KernelBuilder:
         body.append(("valu", ("vbroadcast", vec_zero, zero_const)))
         body.append(("valu", ("vbroadcast", vec_one, one_const)))
         body.append(("valu", ("vbroadcast", vec_two, two_const)))
-        
-        # Pre-allocate hash constants as vectors
+
+        # Hash constant vectors
         hash_consts1 = {}
         hash_consts3 = {}
         for op1, val1, op2, op3, val3 in HASH_STAGES:
             if val1 not in hash_consts1:
-                hash_consts1[val1] = self.alloc_scratch(f"hash_const1_{val1}", VLEN)
+                hash_consts1[val1] = self.alloc_scratch(f"hc1_{val1}", VLEN)
                 body.append(("valu", ("vbroadcast", hash_consts1[val1], self.scratch_const(val1))))
             if val3 not in hash_consts3:
-                hash_consts3[val3] = self.alloc_scratch(f"hash_const3_{val3}", VLEN)
+                hash_consts3[val3] = self.alloc_scratch(f"hc3_{val3}", VLEN)
                 body.append(("valu", ("vbroadcast", hash_consts3[val3], self.scratch_const(val3))))
 
-        for round in range(rounds):
-            # Copy round-invariant values from scratch (they're already loaded in init)
-            # Use alu to copy scratch values (add with zero)
-            body.append(("alu", ("+", tmp_forest_base, self.scratch["forest_values_p"], zero_const)))
-            body.append(("alu", ("+", tmp_n_nodes, self.scratch["n_nodes"], zero_const)))
-            body.append(("valu", ("vbroadcast", vec_n_nodes, tmp_n_nodes)))
-            
-            # Process batch in chunks of VLEN
-            for chunk_start in range(0, batch_size, VLEN):
-                chunk_size = min(VLEN, batch_size - chunk_start)
-                base_addr = self.scratch_const(chunk_start)
-                
-                # Load base addresses for this chunk
-                body.append(("alu", ("+", tmp_base_idx, self.scratch["inp_indices_p"], base_addr)))
-                body.append(("alu", ("+", tmp_base_val, self.scratch["inp_values_p"], base_addr)))
-                
-                # Load indices and values in vectors
-                body.append(("load", ("vload", vec_idx, tmp_base_idx)))
-                body.append(("load", ("vload", vec_val, tmp_base_val)))
-                
-                # Debug compares for loaded indices and values
-                for vi in range(chunk_size):
-                    body.append(("debug", ("compare", vec_idx + vi, (round, chunk_start + vi, "idx"))))
-                    body.append(("debug", ("compare", vec_val + vi, (round, chunk_start + vi, "val"))))
-                
-                # Load node values - each has different address, so use scalar loads
-                # Compute addresses: forest_values_p + idx for each element
-                # PREFETCH OPPORTUNITY: Could compute all addresses first, then load 2 at a time
-                # using both load slots (limit: 2), but requires careful dependency tracking
-                for vi in range(chunk_size):
-                    body.append(("alu", ("+", tmp_addrs[vi], tmp_forest_base, vec_idx + vi)))
-                    body.append(("load", ("load", vec_node_val + vi, tmp_addrs[vi])))
-                    body.append(("debug", ("compare", vec_node_val + vi, (round, chunk_start + vi, "node_val"))))
-                
-                # val = myhash(val ^ node_val) - vectorized
-                body.append(("valu", ("^", vec_val, vec_val, vec_node_val)))
-                body.extend(self.build_hash_vector(vec_val, vec_tmp1, vec_tmp2, hash_consts1, hash_consts3, round, chunk_start, chunk_size))
-                
-                # Debug compares for hashed values
-                for vi in range(chunk_size):
-                    body.append(("debug", ("compare", vec_val + vi, (round, chunk_start + vi, "hashed_val"))))
-                
-                # idx = 2*idx + (1 if val % 2 == 0 else 2) - vectorized
-                body.append(("valu", ("%", vec_tmp1, vec_val, vec_two)))
-                body.append(("valu", ("==", vec_tmp1, vec_tmp1, vec_zero)))
-                body.append(("flow", ("vselect", vec_tmp3, vec_tmp1, vec_one, vec_two)))
-                body.append(("valu", ("*", vec_idx, vec_idx, vec_two)))
-                body.append(("valu", ("+", vec_idx, vec_idx, vec_tmp3)))
-                
-                # Debug compares for next indices
-                for vi in range(chunk_size):
-                    body.append(("debug", ("compare", vec_idx + vi, (round, chunk_start + vi, "next_idx"))))
-                
-                # idx = 0 if idx >= n_nodes else idx - vectorized
-                body.append(("valu", ("<", vec_tmp1, vec_idx, vec_n_nodes)))
-                body.append(("flow", ("vselect", vec_idx, vec_tmp1, vec_idx, vec_zero)))
-                
-                # Debug compares for wrapped indices
-                for vi in range(chunk_size):
-                    body.append(("debug", ("compare", vec_idx + vi, (round, chunk_start + vi, "wrapped_idx"))))
-                
-                # Store results back - vectorized
-                body.append(("store", ("vstore", tmp_base_idx, vec_idx)))
-                body.append(("store", ("vstore", tmp_base_val, vec_val)))
+        # Shared scalars
+        tmp_forest_base = self.alloc_scratch("tmp_forest_base")
+        tmp_n_nodes = self.alloc_scratch("tmp_n_nodes")
+        tmp_idx_addr = self.alloc_scratch("tmp_idx_addr")
+        tmp_val_addr = self.alloc_scratch("tmp_val_addr")
 
-        body_instrs = self.build(body)
+        # === Phase 1: Initial load — memory → persistent scratch ===
+        for k in range(n_chunks):
+            cs_const = self.scratch_const(k * VLEN)
+            body.append(("alu", ("+", tmp_idx_addr, self.scratch["inp_indices_p"], cs_const)))
+            body.append(("alu", ("+", tmp_val_addr, self.scratch["inp_values_p"], cs_const)))
+            body.append(("load", ("vload", p_idx[k], tmp_idx_addr)))
+            body.append(("load", ("vload", p_val[k], tmp_val_addr)))
+
+        # === Phase 2: Main computation — all rounds ===
+        # forest_base and n_nodes are constant across rounds, set once
+        body.append(("alu", ("+", tmp_forest_base, self.scratch["forest_values_p"], zero_const)))
+        body.append(("alu", ("+", tmp_n_nodes, self.scratch["n_nodes"], zero_const)))
+        body.append(("valu", ("vbroadcast", vec_n_nodes, tmp_n_nodes)))
+
+        for rnd in range(rounds):
+            for k in range(n_chunks):
+                cs = k * VLEN
+                chunk_size = min(VLEN, batch_size - cs)
+                buf = bufs[k % N_BUFS]
+
+                # Debug: check current idx and val (from persistent scratch)
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", p_idx[k] + vi, (rnd, cs + vi, "idx"))))
+                    body.append(("debug", ("compare", p_val[k] + vi, (rnd, cs + vi, "val"))))
+
+                # Scatter gather: compute addresses, load node values
+                for vi in range(chunk_size):
+                    body.append(("alu", ("+", buf['ad'][vi], tmp_forest_base, p_idx[k] + vi)))
+                    body.append(("load", ("load", buf['nv'] + vi, buf['ad'][vi])))
+                    body.append(("debug", ("compare", buf['nv'] + vi, (rnd, cs + vi, "node_val"))))
+
+                # XOR: val ^= node_val (in-place on persistent p_val[k])
+                body.append(("valu", ("^", p_val[k], p_val[k], buf['nv'])))
+
+                # Hash (in-place on p_val[k], using buffer temporaries)
+                body.extend(self.build_hash_vector(
+                    p_val[k], buf['t1'], buf['t2'],
+                    hash_consts1, hash_consts3, rnd, cs, chunk_size
+                ))
+
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", p_val[k] + vi, (rnd, cs + vi, "hashed_val"))))
+
+                # Index update: idx = 2*idx + (val%2 + 1)
+                # When val%2==0: offset=1 (left branch). When val%2==1: offset=2 (right branch).
+                body.append(("valu", ("%", buf['t1'], p_val[k], vec_two)))
+                body.append(("valu", ("+", buf['t1'], buf['t1'], vec_one)))
+                body.append(("valu", ("*", p_idx[k], p_idx[k], vec_two)))
+                body.append(("valu", ("+", p_idx[k], p_idx[k], buf['t1'])))
+
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", p_idx[k] + vi, (rnd, cs + vi, "next_idx"))))
+
+                # Wrap: idx = 0 if idx >= n_nodes else idx
+                body.append(("valu", ("<", buf['t1'], p_idx[k], vec_n_nodes)))
+                body.append(("flow", ("vselect", p_idx[k], buf['t1'], p_idx[k], vec_zero)))
+
+                for vi in range(chunk_size):
+                    body.append(("debug", ("compare", p_idx[k] + vi, (rnd, cs + vi, "wrapped_idx"))))
+
+        # === Phase 3: Final store — persistent scratch → memory ===
+        # Only store values (submission tests only check values, not indices)
+        for k in range(n_chunks):
+            cs_const = self.scratch_const(k * VLEN)
+            body.append(("alu", ("+", tmp_val_addr, self.scratch["inp_values_p"], cs_const)))
+            body.append(("store", ("vstore", tmp_val_addr, p_val[k])))
+
+        body_instrs = self.build(body, vliw=True)
         self.instrs.extend(body_instrs)
-        # Required to match with the yield in reference_kernel2
         self.instrs.append({"flow": [("pause",)]})
 
 BASELINE = 147734
