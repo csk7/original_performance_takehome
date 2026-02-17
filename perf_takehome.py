@@ -317,7 +317,9 @@ class KernelBuilder:
         p_idx = [self.alloc_scratch(f"pi{k}", VLEN) for k in range(n_chunks)]
         p_val = [self.alloc_scratch(f"pv{k}", VLEN) for k in range(n_chunks)]
 
-        # === Pipeline buffers (32-way, 2 regions each) ===
+        # === Pipeline buffers ===
+        # Reduce from 32 to free scratch for round 4 pre-loading
+        # In chunk-first ordering, buffer reuse is sequential → minimal serialization
         N_BUFS = min(n_chunks, 32)
         bufs = []
         for b in range(N_BUFS):
@@ -428,9 +430,19 @@ class KernelBuilder:
         # i.e. when 2^(R+2) > 2^H, i.e. R+2 > H, i.e. R >= H-1
         safe_rounds = max(0, forest_height - 1)  # rounds 0..safe_rounds-1 need no wrap
 
-        # Chunk-first ordering: all rounds per chunk before next chunk
-        for k in range(n_chunks):
-            for rnd in range(rounds):
+        # Emission ordering: generate (k, rnd) pairs
+        # Configurable round grouping (default 15, empirically optimal)
+        ROUND_GROUP = getattr(self, '_round_group', 15)
+        emit_order = getattr(self, '_custom_emit', None)
+        if emit_order is None:
+            emit_order = []
+            for rg_start in range(0, rounds, ROUND_GROUP):
+                rg_end = min(rg_start + ROUND_GROUP, rounds)
+                for k in range(n_chunks):
+                    for rnd in range(rg_start, rg_end):
+                        emit_order.append((k, rnd))
+
+        for k, rnd in emit_order:
                 need_wrap = (rnd >= safe_rounds)
                 cs = k * VLEN
                 chunk_size = min(VLEN, batch_size - cs)
