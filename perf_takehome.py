@@ -320,7 +320,7 @@ class KernelBuilder:
         # === Pipeline buffers ===
         # Reduce from 32 to free scratch for round 4 pre-loading
         # In chunk-first ordering, buffer reuse is sequential → minimal serialization
-        N_BUFS = min(n_chunks, 32)
+        N_BUFS = getattr(self, '_n_bufs', min(n_chunks, 32))
         bufs = []
         for b in range(N_BUFS):
             ra = self.alloc_scratch(f"B{b}_a", VLEN)
@@ -339,7 +339,7 @@ class KernelBuilder:
         body.append(("valu", ("vbroadcast", vec_zero, zero_const)))
         body.append(("valu", ("vbroadcast", vec_one, one_const)))
         body.append(("valu", ("vbroadcast", vec_two, two_const)))
-
+        
         # === Hash constant vectors ===
         hash_consts1 = {}
         hash_consts3 = {}
@@ -379,7 +379,7 @@ class KernelBuilder:
             body.append(("load", ("vload", p_val[k], tmp_val_addr)))
 
         # === Setup ===
-        body.append(("alu", ("+", tmp_forest_base, self.scratch["forest_values_p"], zero_const)))
+            body.append(("alu", ("+", tmp_forest_base, self.scratch["forest_values_p"], zero_const)))
         body.append(("alu", ("+", tmp_n_nodes_s, self.scratch["n_nodes"], zero_const)))
         body.append(("valu", ("vbroadcast", vec_n_nodes, tmp_n_nodes_s)))
 
@@ -413,52 +413,88 @@ class KernelBuilder:
             body.append(("load", ("load", val_temps[slot], addr_temps[slot])))
             body.append(("valu", ("vbroadcast", vec, val_temps[slot])))
 
-        # Comparison constant vectors for multiply-accumulate selection (rounds 2-3)
-        comp_vecs = {}
-        for depth in range(2, MAX_PRELOAD + 1):
-            first_idx = (1 << depth) - 1
-            count = 1 << depth
-            for j in range(count):
-                idx = first_idx + j
-                if idx not in comp_vecs:
-                    comp_vecs[idx] = self.alloc_scratch(f"cv{idx}", VLEN)
-                    body.append(("valu", ("vbroadcast", comp_vecs[idx], self.scratch_const(idx))))
+        # Binary tree selection shared temps
+        bt_tmp = self.alloc_scratch("bt_tmp", VLEN)
+
+        # Depth 2: midpoint threshold = first_idx + count/2 = 3 + 2 = 5
+        if MAX_PRELOAD >= 2:
+            bt_mid2 = self.alloc_scratch("bt_mid2", VLEN)
+            body.append(("valu", ("vbroadcast", bt_mid2, self.scratch_const(5))))
+
+        # Depth 3: binary vselect cascade (3 valu + 9 flow instead of 16 valu)
+        if MAX_PRELOAD >= 3:
+            bt_tmp2 = self.alloc_scratch("bt_tmp2", VLEN)
+            bt_tmp3 = self.alloc_scratch("bt_tmp3", VLEN)
+            # Level 0 threshold: first_idx(3) + count/2 = 7 + 4 = 11
+            bt_mid3 = self.alloc_scratch("bt_mid3", VLEN)
+            body.append(("valu", ("vbroadcast", bt_mid3, self.scratch_const(11))))
+            # Level 1 thresholds: bottom half midpoint=9, top half midpoint=13
+            bt_thresh3_lo = self.alloc_scratch("bt_t3lo", VLEN)
+            bt_thresh3_hi = self.alloc_scratch("bt_t3hi", VLEN)
+            body.append(("valu", ("vbroadcast", bt_thresh3_lo, self.scratch_const(9))))
+            body.append(("valu", ("vbroadcast", bt_thresh3_hi, self.scratch_const(13))))
+
+        # Second-traversal separate bt_tmp variants (avoid WAW chain with first traversal)
+        bt_tmp_b = self.alloc_scratch("bt_tmp_b", VLEN)
+        if MAX_PRELOAD >= 3:
+            bt_tmp2_b = self.alloc_scratch("bt_tmp2_b", VLEN)
+            bt_tmp3_b = self.alloc_scratch("bt_tmp3_b", VLEN)
 
         # === Phase 2: Main computation ===
         # Wrap skip: max index after round R (starting from 0) = 2^(R+2) - 2
         # Wrapping needed when 2^(R+2) - 2 >= n_nodes = 2^forest_height - 1
         # i.e. when 2^(R+2) > 2^H, i.e. R+2 > H, i.e. R >= H-1
         safe_rounds = max(0, forest_height - 1)  # rounds 0..safe_rounds-1 need no wrap
+        cycle_len = forest_height + 1  # rounds per full traversal
 
         # Emission ordering: generate (k, rnd) pairs
-        # Configurable round grouping (default 15, empirically optimal)
+        # Interleaved chunk groups within round groups for better VLIW overlap
         ROUND_GROUP = getattr(self, '_round_group', 15)
+        INTERLEAVE = getattr(self, '_interleave', 4)
         emit_order = getattr(self, '_custom_emit', None)
         if emit_order is None:
             emit_order = []
             for rg_start in range(0, rounds, ROUND_GROUP):
                 rg_end = min(rg_start + ROUND_GROUP, rounds)
-                for k in range(n_chunks):
+                for k_base in range(0, n_chunks, INTERLEAVE):
+                    k_end = min(k_base + INTERLEAVE, n_chunks)
                     for rnd in range(rg_start, rg_end):
-                        emit_order.append((k, rnd))
+                        for k in range(k_base, k_end):
+                            emit_order.append((k, rnd))
 
         for k, rnd in emit_order:
-                need_wrap = (rnd >= safe_rounds)
+                effective_depth = rnd % cycle_len
+                # At effective_depth 0 (after wrap), idx is known to be 0.
+                # The next round computes idx from scratch, so the wrap is unnecessary.
+                idx_is_zero = (effective_depth == 0)
+                # Skip idx debug when idx is garbage (after skipped wrap)
+                skip_idx_debug = (effective_depth == 0 and rnd > 0)
                 cs = k * VLEN
                 chunk_size = min(VLEN, batch_size - cs)
                 buf = bufs[k % N_BUFS]
 
                 # Debug: check idx and val
                 for vi in range(chunk_size):
-                    body.append(("debug", ("compare", p_idx[k] + vi, (rnd, cs + vi, "idx"))))
+                    if not skip_idx_debug:
+                        body.append(("debug", ("compare", p_idx[k] + vi, (rnd, cs + vi, "idx"))))
                     body.append(("debug", ("compare", p_val[k] + vi, (rnd, cs + vi, "val"))))
 
                 # --- Get node value ---
-                if rnd <= MAX_PRELOAD:
-                    depth = rnd
+                # Pre-load for first traversal (rnd 0-3) AND second traversal (rnd 11+)
+                # After round forest_height, all indices wrap to 0, restarting from root.
+                # Reuse already-loaded tree_vecs for the cheap depths (0-1).
+                max_preload2 = getattr(self, '_max_preload_depth2', 1)
+                can_preload = (rnd <= MAX_PRELOAD) or (effective_depth <= min(MAX_PRELOAD, max_preload2) and rnd > forest_height)
+                is_second_trav = (rnd > forest_height)
+                if can_preload:
+                    depth = effective_depth
                     first_idx = (1 << depth) - 1 if depth > 0 else 0
                     count = 1 << depth if depth > 0 else 1
                     tvs = tree_vecs[depth]
+                    # Use separate bt_tmp variants for second traversal
+                    _bt = bt_tmp_b if is_second_trav else bt_tmp
+                    _bt2 = bt_tmp2_b if (is_second_trav and MAX_PRELOAD >= 3) else bt_tmp2 if MAX_PRELOAD >= 3 else None
+                    _bt3 = bt_tmp3_b if (is_second_trav and MAX_PRELOAD >= 3) else bt_tmp3 if MAX_PRELOAD >= 3 else None
 
                     if count == 1:
                         # Round 0: just XOR with broadcast tree[0]
@@ -466,25 +502,45 @@ class KernelBuilder:
 
                     elif count == 2:
                         # Round 1: vselect between tree[1] and tree[2]
-                        # p_idx values are 1 or 2. (idx < 2) → 1 if idx==1
                         body.append(("valu", ("<", buf['t1'], p_idx[k], vec_two)))
                         body.append(("flow", ("vselect", buf['t1'], buf['t1'],
                                     tvs[0], tvs[1])))
-                        nv_addr = buf['t1']  # = buf['nv'] = region_a
+                        nv_addr = buf['t1']
+
+                    elif count == 4:
+                        # Depth 2: Binary vselect cascade (2 valu + 3 flow)
+                        body.append(("valu", ("<", buf['t1'], p_idx[k], bt_mid2)))
+                        body.append(("flow", ("vselect", _bt, buf['t1'],
+                                    tvs[0], tvs[2])))   # w0
+                        body.append(("flow", ("vselect", buf['t1'], buf['t1'],
+                                    tvs[1], tvs[3])))   # w1
+                        body.append(("valu", ("%", buf['t2'], p_idx[k], vec_two)))
+                        body.append(("flow", ("vselect", buf['t2'], buf['t2'],
+                                    _bt, buf['t1'])))    # final result
+                        nv_addr = buf['t2']
 
                     else:
-                        # Rounds 2-3: multiply-accumulate selection
-                        # node_val = sum(tree[i] * (idx==i) for i in range)
-                        # Uses buf['t1'] as mask temp, buf['t2'] as accumulator
-                        body.append(("valu", ("==", buf['t1'], p_idx[k],
-                                    comp_vecs[first_idx])))
-                        body.append(("valu", ("*", buf['t2'], tvs[0], buf['t1'])))
-                        for j in range(1, count):
-                            body.append(("valu", ("==", buf['t1'], p_idx[k],
-                                        comp_vecs[first_idx + j])))
-                            body.append(("valu", ("multiply_add", buf['t2'],
-                                        tvs[j], buf['t1'], buf['t2'])))
-                        nv_addr = buf['t2']  # region_b
+                        # Depth 3: Binary vselect cascade (3 valu + 9 flow)
+                        body.append(("valu", ("<", buf['t1'], p_idx[k], bt_mid3)))
+                        body.append(("flow", ("vselect", buf['t2'], buf['t1'],
+                                    bt_thresh3_lo, bt_thresh3_hi)))
+                        body.append(("flow", ("vselect", _bt, buf['t1'],
+                                    tvs[0], tvs[4])))
+                        body.append(("flow", ("vselect", _bt2, buf['t1'],
+                                    tvs[1], tvs[5])))
+                        body.append(("flow", ("vselect", _bt3, buf['t1'],
+                                    tvs[2], tvs[6])))
+                        body.append(("flow", ("vselect", buf['t1'], buf['t1'],
+                                    tvs[3], tvs[7])))
+                        body.append(("valu", ("<", buf['t2'], p_idx[k], buf['t2'])))
+                        body.append(("flow", ("vselect", _bt, buf['t2'],
+                                    _bt, _bt3)))
+                        body.append(("flow", ("vselect", _bt2, buf['t2'],
+                                    _bt2, buf['t1'])))
+                        body.append(("valu", ("%", buf['t2'], p_idx[k], vec_two)))
+                        body.append(("flow", ("vselect", buf['t2'], buf['t2'],
+                                    _bt, _bt2)))
+                        nv_addr = buf['t2']
 
                     # Debug for node_val
                     for vi in range(chunk_size):
@@ -516,33 +572,57 @@ class KernelBuilder:
                     body.append(("debug", ("compare", p_val[k] + vi,
                                 (rnd, cs + vi, "hashed_val"))))
 
-                # --- Index update (reordered for parallelism) ---
-                # idx = 2*idx + 1 + (val%2)
-                # multiply_add and % can execute in parallel (no data dependency)
-                # then + depends on both → 2 cycles latency instead of 3
-                body.append(("valu", ("multiply_add", p_idx[k], p_idx[k],
-                            vec_two, vec_one)))       # idx = 2*idx + 1
-                body.append(("valu", ("%", buf['t1'], p_val[k], vec_two)))  # t1 = val%2
-                body.append(("valu", ("+", p_idx[k], p_idx[k], buf['t1'])))  # idx += val%2
+                # --- Index update ---
+                if idx_is_zero:
+                    # At effective_depth 0, idx is known to be 0 (from init or implied wrap).
+                    # idx = 2*0 + 1 + val%2 = val%2 + 1 → saves 1 multiply_add
+                    body.append(("valu", ("%", buf['t1'], p_val[k], vec_two)))  # t1 = val%2
+                    body.append(("valu", ("+", p_idx[k], buf['t1'], vec_one)))  # idx = val%2 + 1
+                else:
+                    # idx = 2*idx + 1 + (val%2)
+                    # multiply_add and % execute in parallel (no data dependency)
+                    body.append(("valu", ("multiply_add", p_idx[k], p_idx[k],
+                                vec_two, vec_one)))       # idx = 2*idx + 1
+                    body.append(("valu", ("%", buf['t1'], p_val[k], vec_two)))  # t1 = val%2
+                    body.append(("valu", ("+", p_idx[k], p_idx[k], buf['t1'])))  # idx += val%2
 
                 for vi in range(chunk_size):
                     body.append(("debug", ("compare", p_idx[k] + vi,
                                 (rnd, cs + vi, "next_idx"))))
 
-                # --- Wrap (skip for safe rounds where max_idx < n_nodes) ---
-                if need_wrap:
-                    body.append(("valu", ("<", buf['t1'], p_idx[k], vec_n_nodes)))
-                    body.append(("flow", ("vselect", p_idx[k], buf['t1'], p_idx[k], vec_zero)))
-
+                # Wrap is NOT needed: at round forest_height, ALL elements wrap to 0.
+                # The next round (effective_depth 0) computes idx from scratch,
+                # so the old idx value is never read.
+                skip_wrapped_debug = (effective_depth == forest_height)
                 for vi in range(chunk_size):
-                    body.append(("debug", ("compare", p_idx[k] + vi,
-                                (rnd, cs + vi, "wrapped_idx"))))
+                    if not skip_wrapped_debug:
+                        body.append(("debug", ("compare", p_idx[k] + vi,
+                                    (rnd, cs + vi, "wrapped_idx"))))
 
                 # Inline final store after last round (overlaps with other chunks)
                 if rnd == rounds - 1:
                     cs_const = self.scratch_const(k * VLEN)
                     body.append(("alu", ("+", tmp_val_addr, self.scratch["inp_values_p"], cs_const)))
                     body.append(("store", ("vstore", tmp_val_addr, p_val[k])))
+
+        # Move any scratch_const ops added during body construction into the
+        # VLIW body (they were appended to self.instrs as 1-op bundles).
+        # By merging them, the VLIW scheduler can pack them 2/cycle with other ops.
+        pre_body_end = len(self.instrs)
+        # Find where the init pause is
+        pause_idx = None
+        for pi in range(pre_body_end - 1, -1, -1):
+            if 'flow' in self.instrs[pi] and any(s[0] == 'pause' for s in self.instrs[pi]['flow']):
+                pause_idx = pi
+                break
+        if pause_idx is not None and pause_idx + 1 < pre_body_end:
+            # Extract post-pause const ops and prepend to body
+            const_ops = self.instrs[pause_idx + 1:]
+            self.instrs = self.instrs[:pause_idx + 1]
+            for instr in const_ops:
+                for eng, slots in instr.items():
+                    for slot in slots:
+                        body.insert(0, (eng, slot))
 
         body_instrs = self.build(body, vliw=True)
         self.instrs.extend(body_instrs)
