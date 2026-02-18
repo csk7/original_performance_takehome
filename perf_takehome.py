@@ -282,12 +282,15 @@ class KernelBuilder:
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        Optimized kernel with:
+        Optimized kernel generalized for forest_height 8-10, rounds 8-20.
         - Persistent scratch (indices/values stay in scratch across rounds)
-        - 32-way multi-buffering (independent buffers per chunk for VLIW overlap)
+        - Multi-buffering (independent buffers per chunk for VLIW overlap)
         - multiply_add hash (3 stages collapse from 3→1 valu each)
         - multiply_add index update (2→1 valu)
-        - Early-round tree pre-loading (rounds 0-3: known indices → no scatter)
+        - Tree pre-loading: depths 0-3 on first traversal, 0-MAX_PRELOAD on repeats
+        - Deterministic wrap: at depth==forest_height, ALL indices wrap to 0
+        - Binary tree vselect cascade for depths 2-3 (saves valu, uses flow)
+        - idx-is-zero optimization: after wrap, skip multiply_add for idx update
         """
         tmp1 = self.alloc_scratch("tmp1")
         tmp2 = self.alloc_scratch("tmp2")
@@ -435,16 +438,15 @@ class KernelBuilder:
             body.append(("valu", ("vbroadcast", bt_thresh3_hi, self.scratch_const(13))))
 
         # Second-traversal separate bt_tmp variants (avoid WAW chain with first traversal)
+        # How many depths to preload in the 2nd+ traversals (after wrap to root)
+        # Depth 0-1: cheap (≤1 flow/chunk). Depth 2+: flow-heavy, worse than scatter.
+        max_preload2 = getattr(self, '_max_preload_depth2', min(1, MAX_PRELOAD))
         bt_tmp_b = self.alloc_scratch("bt_tmp_b", VLEN)
         if MAX_PRELOAD >= 3:
             bt_tmp2_b = self.alloc_scratch("bt_tmp2_b", VLEN)
             bt_tmp3_b = self.alloc_scratch("bt_tmp3_b", VLEN)
 
         # === Phase 2: Main computation ===
-        # Wrap skip: max index after round R (starting from 0) = 2^(R+2) - 2
-        # Wrapping needed when 2^(R+2) - 2 >= n_nodes = 2^forest_height - 1
-        # i.e. when 2^(R+2) > 2^H, i.e. R+2 > H, i.e. R >= H-1
-        safe_rounds = max(0, forest_height - 1)  # rounds 0..safe_rounds-1 need no wrap
         cycle_len = forest_height + 1  # rounds per full traversal
 
         # Emission ordering: generate (k, rnd) pairs
@@ -480,10 +482,9 @@ class KernelBuilder:
                     body.append(("debug", ("compare", p_val[k] + vi, (rnd, cs + vi, "val"))))
 
                 # --- Get node value ---
-                # Pre-load for first traversal (rnd 0-3) AND second traversal (rnd 11+)
+                # Pre-load for first traversal (rnd 0..MAX_PRELOAD) AND later traversals
                 # After round forest_height, all indices wrap to 0, restarting from root.
-                # Reuse already-loaded tree_vecs for the cheap depths (0-1).
-                max_preload2 = getattr(self, '_max_preload_depth2', 1)
+                # Reuse already-loaded tree_vecs for depths up to max_preload2.
                 can_preload = (rnd <= MAX_PRELOAD) or (effective_depth <= min(MAX_PRELOAD, max_preload2) and rnd > forest_height)
                 is_second_trav = (rnd > forest_height)
                 if can_preload:
